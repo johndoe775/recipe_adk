@@ -34,7 +34,7 @@ app = FastAPI(title="Recipe Assistant API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "https://johndoe775.github.io/recipe_adk/",
+        "https://johndoe775.github.io",
         "http://localhost:5500",
         "http://127.0.0.1:5500",
     ],
