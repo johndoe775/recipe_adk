@@ -6,4 +6,4 @@ litellm>=1.105.1
 uvicorn>=0.50.0
 aiosqlite>=0.22.1
 fastapi>=0.115.0
-sentence-transformers>=4.1.0
+requests>=2.32.0

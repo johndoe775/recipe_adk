@@ -1,3 +1,4 @@
+import os
 from root_agent.schema import Recipe
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.agents import Agent
@@ -8,20 +9,17 @@ from pinecone import Pinecone
 from functools import lru_cache
 from dotenv import load_dotenv
 
-import json
-import os
-import urllib.request
+import requests
 
 load_dotenv()
 
 # -----------------------------------
 # Lazy, cached initialization.
-# Uses Hugging Face Inference API for all-MiniLM-L6-v2 embeddings
-# to match existing Pinecone vectors without loading local model.
 # -----------------------------------
 
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-DEFAULT_EMBEDDING_SERVICE_URL = "http://127.0.0.1:8001"
+MODEL = "@cf/baai/bge-small-en-v1.5"
+INDEX_NAME = "recipes-open-source"
+VECTOR_DIMENSION = 384
 
 
 @lru_cache(maxsize=1)
@@ -37,22 +35,13 @@ def get_groq_model():
 
 
 @lru_cache(maxsize=1)
-def get_embedding_client():
-    """Return the configured external embedding service base URL."""
-    service_url = os.getenv("EMBEDDING_SERVICE_URL", DEFAULT_EMBEDDING_SERVICE_URL).rstrip("/")
-    if not service_url:
-        raise ValueError("EMBEDDING_SERVICE_URL is missing from the environment")
-    return {"base_url": service_url}
-
-
-@lru_cache(maxsize=1)
 def get_pinecone_index():
     pinecone_api_key = os.getenv("PINECONE_API_KEY")
     if not pinecone_api_key:
         raise ValueError("PINECONE_API_KEY is missing from the environment")
 
     pc = Pinecone(api_key=pinecone_api_key)
-    return pc.Index("recipes")
+    return pc.Index(INDEX_NAME)
 
 
 # -----------------------------------
@@ -62,28 +51,50 @@ def get_pinecone_index():
 @lru_cache(maxsize=1000)
 def embed_query(query: str) -> tuple:
     """
-    Cache embeddings for repeated queries using the dedicated embedding service.
-    Uses all-MiniLM-L6-v2 to match the existing Pinecone vectors.
+    Cache Cloudflare embeddings for repeated queries.
     Tuple makes the cached result immutable.
     """
-    client = get_embedding_client()
-    service_url = client["base_url"]
-    payload = json.dumps({"text": query.strip(), "normalize": False}).encode("utf-8")
-    request = urllib.request.Request(
-        f"{service_url}/embed",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+    query_text = (
+        "Represent this sentence for searching relevant passages: " + query
     )
+    return tuple(get_embeddings(query_text)[0])
 
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = json.loads(response.read().decode("utf-8"))
 
-    vector = data.get("embedding")
-    if not vector:
-        raise ValueError("Embedding service returned no embedding data")
+def get_embeddings(texts: str | list[str]) -> list[list[float]]:
+    if isinstance(texts, str):
+        texts = [texts]
 
-    return tuple(vector)
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+    api_token = os.getenv("CLOUDFLARE_API_TOKEN")
+    if not account_id or not api_token:
+        raise ValueError(
+            "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required"
+        )
+
+    response = requests.post(
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{MODEL}",
+        headers={
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+        },
+        json={"text": texts},
+        timeout=120,
+    )
+    response.raise_for_status()
+
+    result = response.json()
+    embeddings = result["result"]["data"]
+    if len(embeddings) != len(texts):
+        raise ValueError("Embedding count mismatch")
+
+    for embedding in embeddings:
+        if len(embedding) != VECTOR_DIMENSION:
+            raise ValueError(
+                f"Expected {VECTOR_DIMENSION} dimensions, "
+                f"received {len(embedding)}"
+            )
+
+    return embeddings
 
 
 # -----------------------------------
@@ -97,7 +108,7 @@ def search_recipes(query: str) -> dict:
     """
 
     pinecone_index = get_pinecone_index()
-    query_vector = list(embed_query(query.strip().lower()))
+    query_vector = list(embed_query(query.strip()))
 
     results = pinecone_index.query(
         vector=query_vector,

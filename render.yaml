@@ -16,5 +16,3 @@ services:
         value: "1"
       - key: PYTHON_VERSION
         value: "3.12.11"
-      - key: EMBEDDING_SERVICE_URL
-        value: https://recipe-embedding.onrender.com
