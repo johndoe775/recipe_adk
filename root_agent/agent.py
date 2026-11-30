@@ -1,4 +1,6 @@
 import os
+import random
+import time
 from root_agent.schema import Recipe
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.agents import Agent
@@ -20,6 +22,44 @@ load_dotenv()
 MODEL = "@cf/baai/bge-small-en-v1.5"
 INDEX_NAME = "recipes-open-source"
 VECTOR_DIMENSION = 384
+
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_EMBEDDING_ATTEMPTS = 5
+MAX_RETRY_DELAY = 30.0
+
+
+def _retry_delay(response: requests.Response | None, attempt: int) -> float:
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(1.0, float(retry_after))
+            except ValueError:
+                pass
+    return min(MAX_RETRY_DELAY, 2 ** attempt) + random.uniform(0, 0.5)
+
+
+def _post_with_retry(url: str, *, headers, json, timeout, max_attempts: int) -> requests.Response:
+    for attempt in range(max_attempts):
+        is_last = attempt == max_attempts - 1
+        try:
+            response = requests.post(url, headers=headers, json=json, timeout=timeout)
+        except requests.RequestException:
+            if is_last:
+                raise
+            time.sleep(_retry_delay(None, attempt))
+            continue
+
+        if response.status_code not in RETRYABLE_STATUS:
+            response.raise_for_status()
+            return response
+
+        if is_last:
+            response.raise_for_status()
+
+        time.sleep(_retry_delay(response, attempt))
+
+    raise RuntimeError("retry loop exited unexpectedly")
 
 
 @lru_cache(maxsize=1)
@@ -71,7 +111,7 @@ def get_embeddings(texts: str | list[str]) -> list[list[float]]:
             "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required"
         )
 
-    response = requests.post(
+    response = _post_with_retry(
         f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{MODEL}",
         headers={
             "Authorization": f"Bearer {api_token}",
@@ -79,8 +119,8 @@ def get_embeddings(texts: str | list[str]) -> list[list[float]]:
         },
         json={"text": texts},
         timeout=120,
+        max_attempts=MAX_EMBEDDING_ATTEMPTS,
     )
-    response.raise_for_status()
 
     result = response.json()
     embeddings = result["result"]["data"]
