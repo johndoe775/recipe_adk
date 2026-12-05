@@ -17,3 +17,4 @@ __pycache__/
 sessions.db
 
 health-monitor
+.kilo/
